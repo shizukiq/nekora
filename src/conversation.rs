@@ -31,6 +31,7 @@ pub struct ConversationBatch {
     pub messages: Vec<ConversationMessage>,
     pub first_message_at: i64,
     pub silent_reviews: u32,
+    pub error_streak: u32,
     pub receipts: Vec<ToolReceipt>,
 }
 
@@ -54,8 +55,13 @@ struct Pending {
     typing_until: i64,
     retry_after: i64,
     silent_reviews: u32,
+    // Failed attempts in a row. Kept apart from silent_reviews, which counts deliberate silence.
+    error_streak: u32,
     // Arrival order, so when several chats are ready at once the oldest goes first.
     sequence: u64,
+    // True if this entry was created purely for typing before any message arrived.
+    // Prevents returning empty batches from take_ready.
+    typing_only: bool,
 }
 
 struct GroupSession {
@@ -70,6 +76,10 @@ impl Pending {
     }
 
     fn is_ready(&self, now_ms: i64) -> bool {
+        // Never return a batch with zero messages (e.g., typing-only entries).
+        if self.messages.is_empty() {
+            return false;
+        }
         if now_ms < self.retry_after {
             return false;
         }
@@ -81,14 +91,18 @@ impl Pending {
         now_ms >= self.last_message_at + QUIET_MS && now_ms >= self.typing_until
     }
 
-    fn deadline(&self, now_ms: i64) -> i64 {
-        if self.messages.len() >= MAX_BATCH_MESSAGES {
-            return now_ms.max(self.retry_after);
+    /// None for a typing-only entry: there is no batch to wake for.
+    fn deadline(&self, now_ms: i64) -> Option<i64> {
+        if self.messages.is_empty() {
+            return None;
         }
-        self.retry_after.max(
+        if self.messages.len() >= MAX_BATCH_MESSAGES {
+            return Some(now_ms.max(self.retry_after));
+        }
+        Some(self.retry_after.max(
             (self.first_message_at + MAX_BATCH_MS)
                 .min((self.last_message_at + QUIET_MS).max(self.typing_until)),
-        )
+        ))
     }
 }
 
@@ -179,9 +193,17 @@ impl Conversation {
                 typing_until: 0,
                 retry_after: 0,
                 silent_reviews: 0,
+                error_streak: 0,
                 sequence: seq,
+                typing_only: false,
             }
         });
+        // If this was a typing-only entry, mark it as having real messages now.
+        // Its first_message_at is a typing time; the batch clock starts at this message.
+        if pending.typing_only {
+            pending.first_message_at = now_ms;
+        }
+        pending.typing_only = false;
         if pending.retry_after > now_ms {
             pending.retry_after = 0;
         }
@@ -190,14 +212,32 @@ impl Conversation {
         pending.keep_recent_messages();
     }
 
-    /// Extend a chat's typing hold, but only if the typer already has a message
-    /// pending: a bare "typing…" from someone who hasn't said anything yet is not
-    /// a thought to wait on.
+    /// Extend a chat's typing hold. A typer with a message already pending extends
+    /// it, and so does a typing-only entry: someone typing before their first
+    /// message is still mid-thought. Typing never makes a batch ready by itself;
+    /// it only delays one that already has messages.
     pub fn note_typing(&mut self, chat_id: i64, sender_id: i64, now_ms: i64) -> bool {
-        let Some(pending) = self.pending.get_mut(&chat_id) else {
-            return false;
-        };
-        if !pending.messages.iter().any(|m| m.sender_id == sender_id) {
+        let sequence = &mut self.next_sequence;
+        let pending = self.pending.entry(chat_id).or_insert_with(|| {
+            let seq = *sequence;
+            *sequence += 1;
+            Pending {
+                messages: Vec::new(),
+                receipts: Vec::new(),
+                first_message_at: now_ms,
+                last_message_at: now_ms,
+                typing_until: 0,
+                retry_after: 0,
+                silent_reviews: 0,
+                error_streak: 0,
+                sequence: seq,
+                typing_only: true,
+            }
+        });
+        // If we already have messages from this sender, or it's a typing-only
+        // entry (no real messages yet), extend the typing hold.
+        let has_sender_message = pending.messages.iter().any(|m| m.sender_id == sender_id);
+        if !has_sender_message && !pending.typing_only {
             return false;
         }
         pending.typing_until = pending.typing_until.max(now_ms + TYPING_HOLD_MS);
@@ -213,7 +253,7 @@ impl Conversation {
             .filter(|(_, pending)| pending.is_ready(now_ms))
             .min_by_key(|(chat_id, pending)| (**chat_id < 0, pending.sequence))
             .map(|(chat_id, _)| *chat_id)?;
-        let pending = self.pending.remove(&chat_id).unwrap();
+        let pending = self.pending.remove(&chat_id)?; // found via min_by_key, so should exist
         if let Some(session) = self.group_sessions.get_mut(&chat_id) {
             session.considered = true;
         }
@@ -222,6 +262,7 @@ impl Conversation {
             messages: pending.messages,
             first_message_at: pending.first_message_at,
             silent_reviews: pending.silent_reviews,
+            error_streak: pending.error_streak,
             receipts: pending.receipts,
         })
     }
@@ -241,31 +282,55 @@ impl Conversation {
                     typing_until: 0,
                     retry_after: now_ms + QUIET_MS,
                     silent_reviews: batch.silent_reviews,
+                    error_streak: batch.error_streak,
                     sequence,
+                    typing_only: false,
                 });
                 pending.keep_recent_messages();
             }
             std::collections::btree_map::Entry::Occupied(mut entry) => {
                 let pending = entry.get_mut();
+                let batch_has_messages = !batch.messages.is_empty();
                 pending.messages.splice(0..0, batch.messages);
                 pending.receipts.splice(0..0, batch.receipts);
-                pending.first_message_at = pending.first_message_at.min(batch.first_message_at);
+                if pending.typing_only && batch_has_messages {
+                    // A typing-only entry's first_message_at is a typing time, not a message time.
+                    pending.first_message_at = batch.first_message_at;
+                    pending.typing_only = false;
+                } else {
+                    pending.first_message_at = pending.first_message_at.min(batch.first_message_at);
+                }
                 pending.silent_reviews = pending.silent_reviews.max(batch.silent_reviews);
+                pending.error_streak = pending.error_streak.max(batch.error_streak);
                 pending.keep_recent_messages();
             }
         }
     }
 
     /// Retry backend failures without counting them as deliberate silence.
-    pub fn retry_after_error(&mut self, batch: ConversationBatch, now_ms: i64) {
+    ///
+    /// Uses exponential backoff (like `defer_after_silence`) instead of a fixed
+    /// interval, so repeated failures gradually back off toward the heartbeat
+    /// interval rather than hammering Telegram at a constant rate.
+    pub fn retry_after_error(&mut self, mut batch: ConversationBatch, now_ms: i64) {
         let chat_id = batch.chat_id;
-        let has_new_messages = self.pending.contains_key(&chat_id);
+        batch.error_streak = batch.error_streak.saturating_add(1);
+        let had_pending = self.pending.contains_key(&chat_id);
         self.restore(batch, now_ms);
-        if !has_new_messages {
+        if !had_pending {
             if let Some(pending) = self.pending.get_mut(&chat_id) {
-                pending.retry_after = now_ms + PRIVATE_RETRY_MS;
+                pending.retry_after = now_ms + Self::calc_retry_after(pending.error_streak);
             }
         }
+    }
+
+    fn calc_retry_after(error_streak: u32) -> i64 {
+        const BASE: i64 = 60_000;  // 60s base
+        const MAX: i64 = 27 * 60_000;  // 27min max
+        // Multiplier: 2^(error_streak-1), capped at 30 to avoid overflow
+        let exponent = error_streak.saturating_sub(1).min(30);
+        let multiplier = 1_i64.checked_shl(exponent).unwrap_or(i64::MAX);
+        BASE.saturating_mul(multiplier).min(MAX)
     }
 
     /// Keep a deliberately unanswered batch alive. Repeated silence backs off
@@ -275,6 +340,8 @@ impl Conversation {
             return;
         }
         batch.silent_reviews = batch.silent_reviews.saturating_add(1);
+        // A deliberate silence completes the attempt, so it ends any failure streak.
+        batch.error_streak = 0;
         let base = PRIVATE_RETRY_MS;
         let multiplier = 1_i64
             .checked_shl(batch.silent_reviews.saturating_sub(1).min(30))
@@ -292,15 +359,24 @@ impl Conversation {
                     typing_until: 0,
                     retry_after,
                     silent_reviews: batch.silent_reviews,
+                    error_streak: batch.error_streak,
                     sequence,
+                    typing_only: false,
                 });
                 pending.keep_recent_messages();
             }
             std::collections::btree_map::Entry::Occupied(mut entry) => {
                 let pending = entry.get_mut();
+                let batch_has_messages = !batch.messages.is_empty();
                 pending.messages.splice(0..0, batch.messages);
                 pending.receipts.splice(0..0, batch.receipts);
-                pending.first_message_at = pending.first_message_at.min(batch.first_message_at);
+                if pending.typing_only && batch_has_messages {
+                    // A typing-only entry's first_message_at is a typing time, not a message time.
+                    pending.first_message_at = batch.first_message_at;
+                    pending.typing_only = false;
+                } else {
+                    pending.first_message_at = pending.first_message_at.min(batch.first_message_at);
+                }
                 pending.silent_reviews = pending.silent_reviews.max(batch.silent_reviews);
                 pending.keep_recent_messages();
             }
@@ -317,14 +393,16 @@ impl Conversation {
     }
 
     pub fn has_pending_private(&self) -> bool {
-        self.pending.keys().any(|chat_id| *chat_id > 0)
+        self.pending
+            .iter()
+            .any(|(chat_id, pending)| *chat_id > 0 && !pending.messages.is_empty())
     }
 
     pub fn next_private_deadline(&self, now_ms: i64) -> Option<i64> {
         self.pending
             .iter()
             .filter(|(chat_id, _)| **chat_id > 0)
-            .map(|(_, pending)| pending.deadline(now_ms))
+            .filter_map(|(_, pending)| pending.deadline(now_ms))
             .min()
     }
 
@@ -332,7 +410,7 @@ impl Conversation {
     pub fn next_deadline(&self, now_ms: i64) -> i64 {
         self.pending
             .values()
-            .map(|pending| pending.deadline(now_ms))
+            .filter_map(|pending| pending.deadline(now_ms))
             .min()
             .unwrap_or(-1)
     }
@@ -459,6 +537,57 @@ mod tests {
     }
 
     #[test]
+    fn typing_only_entry_does_not_force_an_early_batch() {
+        let mut conversation = Conversation::default();
+        // typing before any message creates a typing-only entry
+        assert!(conversation.note_typing(42, 1, 1_000));
+        // typing alone is never a batch
+        assert!(conversation.take_ready(10_000).is_none());
+        // the first real message arrives much later; its quiet window starts there
+        conversation.push(42, message(1, "hello"), 30_000);
+        assert!(conversation.take_ready(31_000).is_none());
+        assert!(conversation.take_ready(30_000 + QUIET_MS).is_some());
+    }
+
+    #[test]
+    fn restore_onto_typing_only_entry_takes_batch_first_message_time() {
+        let mut conversation = Conversation::default();
+        assert!(conversation.note_typing(42, 1, 1_000));
+        let batch = ConversationBatch {
+            chat_id: 42,
+            messages: vec![message(1, "hello")],
+            first_message_at: 20_000,
+            silent_reviews: 0,
+            error_streak: 0,
+            receipts: Vec::new(),
+        };
+        conversation.restore(batch, 20_500);
+        let ready = conversation
+            .take_ready(20_500)
+            .expect("restored batch is ready");
+        assert_eq!(ready.first_message_at, 20_000);
+    }
+
+    #[test]
+    fn defer_onto_typing_only_entry_takes_batch_first_message_time() {
+        let mut conversation = Conversation::default();
+        assert!(conversation.note_typing(42, 1, 1_000));
+        let batch = ConversationBatch {
+            chat_id: 42,
+            messages: vec![message(1, "hello")],
+            first_message_at: 20_000,
+            silent_reviews: 0,
+            error_streak: 0,
+            receipts: Vec::new(),
+        };
+        conversation.defer_after_silence(batch, 20_500);
+        let ready = conversation
+            .take_ready(20_500)
+            .expect("deferred batch is ready");
+        assert_eq!(ready.first_message_at, 20_000);
+    }
+
+    #[test]
     fn splits_on_blank_lines_but_keeps_code_fences_whole() {
         let parts = split_message("first thought\n\nsecond thought", 4096);
         assert_eq!(parts, vec!["first thought", "second thought"]);
@@ -515,6 +644,30 @@ mod tests {
         conversation.message_arrived(7);
 
         assert!(!conversation.generation_is_current(generation));
+    }
+
+    #[test]
+    fn retry_after_error_escalates_with_each_failure() {
+        let mut conversation = Conversation::default();
+        let mut batch = ConversationBatch {
+            chat_id: 42,
+            messages: vec![message(1, "hello")],
+            first_message_at: 0,
+            silent_reviews: 0,
+            error_streak: 0,
+            receipts: Vec::new(),
+        };
+        let mut now = 1_000;
+        // Each consecutive failure doubles the wait: 60s, 120s, 240s.
+        for expected_wait in [60_000, 120_000, 240_000] {
+            conversation.retry_after_error(batch, now);
+            assert_eq!(conversation.next_deadline(now), now + expected_wait);
+            now += expected_wait;
+            batch = conversation
+                .take_ready(now)
+                .expect("ready once the backoff elapses");
+        }
+        assert_eq!(batch.silent_reviews, 0, "failures must not count as silence");
     }
 
     #[test]

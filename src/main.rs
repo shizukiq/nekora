@@ -806,6 +806,7 @@ async fn run_turn(app: &Arc<App>, batch: Option<ConversationBatch>) -> Result<()
                 mut messages,
                 first_message_at,
                 silent_reviews,
+                error_streak,
                 mut receipts,
             } = batch;
             let mut events = to_events(chat_id, messages.clone());
@@ -821,6 +822,7 @@ async fn run_turn(app: &Arc<App>, batch: Option<ConversationBatch>) -> Result<()
                                 messages,
                                 first_message_at,
                                 silent_reviews,
+                                error_streak,
                                 receipts,
                             },
                             app.monotonic_ms(),
@@ -877,6 +879,7 @@ async fn run_turn(app: &Arc<App>, batch: Option<ConversationBatch>) -> Result<()
                                 messages,
                                 first_message_at,
                                 silent_reviews,
+                                error_streak,
                                 receipts,
                             },
                             app.monotonic_ms(),
@@ -901,6 +904,7 @@ async fn run_turn(app: &Arc<App>, batch: Option<ConversationBatch>) -> Result<()
                     messages,
                     first_message_at,
                     silent_reviews,
+                    error_streak,
                     receipts,
                 };
                 match outcome {
@@ -1089,32 +1093,42 @@ async fn handle_incoming(app: &Arc<App>, message: Message, is_edit: bool) {
         return;
     }
     let now_ms = app.monotonic_ms();
-    if chat_id < 0
-        && !app.conversation.lock().unwrap().should_open_group_turn(
-            chat_id,
-            message.mentioned(),
-            now_ms,
-        )
-    {
+    // Hold the conversation lock across should_open_group_turn and push to
+    // avoid a TOCTOU race where another message could arrive in between.
+    let should_process = {
+        let mut conversation = app.conversation.lock().unwrap();
+        if chat_id < 0 && !conversation.should_open_group_turn(chat_id, message.mentioned(), now_ms) {
+            false
+        } else {
+            if chat_id > 0 {
+                conversation.private_message_arrived(chat_id);
+            } else {
+                conversation.message_arrived(chat_id);
+            }
+            conversation.push(
+                incoming.chat_id,
+                ConversationMessage {
+                    sender_id: incoming.sender_id,
+                    message_id: incoming.message_id,
+                    sender: incoming.sender,
+                    username: incoming.username,
+                    timestamp: incoming.timestamp,
+                    metadata: incoming.metadata,
+                    text: incoming.text,
+                    needs_social_appraisal: true,
+                },
+                now_ms,
+            );
+            true
+        }
+    };
+    if !should_process {
         return;
     }
-    app.message_arrived(chat_id);
-    app.conversation.lock().unwrap().push(
-        incoming.chat_id,
-        ConversationMessage {
-            sender_id: incoming.sender_id,
-            message_id: incoming.message_id,
-            sender: incoming.sender,
-            username: incoming.username,
-            timestamp: incoming.timestamp,
-            metadata: incoming.metadata,
-            text: incoming.text,
-            needs_social_appraisal: true,
-        },
-        now_ms,
-    );
     app.heartbeat.lock().unwrap().wake();
     app.wake.notify_one();
+    app.generation_changed.notify_waiters();
+    app.generation_changed.notify_one();
 }
 
 async fn handle_update(app: &Arc<App>, update: Update) {

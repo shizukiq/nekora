@@ -286,6 +286,19 @@ pub fn schema() -> Vec<ChatCompletionTools> {
     .collect()
 }
 
+/// Normalize a JSON argument string by parsing and re-serializing it.
+/// This ensures consistent key ordering and removes extra whitespace,
+/// making deduplication comparisons reliable regardless of how the
+/// caller formatted the JSON.
+fn normalize_json_args(args_str: &str) -> String {
+    let args: Value = match serde_json::from_str(args_str) {
+        Ok(v) => v,
+        Err(_) => return args_str.to_string(),
+    };
+    // Sort keys for deterministic output, then serialize without pretty-printing.
+    serde_json::to_string(&args).unwrap_or_else(|_| args_str.to_string())
+}
+
 /// Dispatch one tool call; always return a string for the model to read next.
 pub async fn run(
     app: &Arc<App>,
@@ -297,29 +310,35 @@ pub async fn run(
     let arguments = parse_tool_arguments(args_json).ok().map(|mut args| {
         if args
             .get("repeat_request_message_id")
-            .is_some_and(Value::is_null)
+            .is_some_and(|v| v.is_null())
         {
-            args.as_object_mut()
-                .unwrap()
-                .remove("repeat_request_message_id");
+            args.as_object_mut().and_then(|obj| obj.remove("repeat_request_message_id"));
         }
         if let Some(generation) = generation {
             if matches!(
                 name,
                 "send_message" | "send_sticker" | "send_custom_emoji" | "generate_image"
             ) {
-                args.as_object_mut()
-                    .unwrap()
-                    .entry("chat_id")
-                    .or_insert(json!(generation.chat_id()));
+                if let Some(obj) = args.as_object_mut() {
+                    obj.entry("chat_id")
+                        .or_insert(json!(generation.chat_id()));
+                }
             }
         }
-        args.to_string()
+        // Normalize the JSON so deduplication works regardless of key order/whitespace.
+        normalize_json_args(&args.to_string())
     });
     if let Some(receipt) = receipts.iter().find(|receipt| {
-        receipt.name == name && arguments.as_deref() == Some(receipt.arguments.as_str())
+        receipt.name == name
+            && {
+                let norm = normalize_json_args(&receipt.arguments);
+                arguments.as_deref() == Some(norm.as_str())
+            }
     }) {
-        return format!("Previously executed; not repeated. Previous result: {}. Continue unfinished work. Only if a person explicitly requested this action again, supply repeat_request_message_id from that new request and reuse it on retries.", receipt.result);
+        return format!(
+            "Previously executed; not repeated. Previous result: {}. Continue unfinished work. Only if a person explicitly requested this action again, supply repeat_request_message_id from that new request and reuse it on retries.",
+            receipt.result
+        );
     }
     match dispatch(app, name, args_json, generation).await {
         Ok(result) => {
